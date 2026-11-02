@@ -1347,8 +1347,15 @@ function renderBackupModal() {
             </p>
             <form id="exportForm" style="display:flex;flex-direction:column;gap:10px;">
               <div class="form-group">
-                <label class="form-label">Senha opcional para proteger o arquivo</label>
-                <input class="form-input" type="password" name="password" placeholder="Opcional (vazio usa chave mestra)" />
+                <label class="form-label">Proteção do arquivo</label>
+                <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text-muted);">
+                  <input type="checkbox" id="useBackupPassword" />
+                  Proteger este arquivo com uma senha
+                </label>
+                <input class="form-input" type="password" name="backup_password" autocomplete="new-password" autocapitalize="none" spellcheck="false" data-lpignore="true" data-1p-ignore placeholder="Senha do arquivo" disabled />
+                <p style="font-size:12px;color:var(--text-muted);margin:6px 0 0;">
+                  Sem senha, o arquivo é cifrado com a chave mestra do servidor e só abre nele.
+                </p>
               </div>
               <button class="btn btn-primary" type="submit">
                 Baixar Arquivo de Backup
@@ -1370,7 +1377,10 @@ function renderBackupModal() {
               </div>
               <div class="form-group">
                 <label class="form-label">Senha do backup (se houver)</label>
-                <input class="form-input" type="password" name="password" placeholder="Senha usada no download" />
+                <input class="form-input" type="password" name="backup_password" autocomplete="off" autocapitalize="none" spellcheck="false" data-lpignore="true" data-1p-ignore placeholder="Senha usada no download" />
+                <p style="font-size:12px;color:var(--text-muted);margin:6px 0 0;">
+                  Deixe em branco se o download foi feito sem senha.
+                </p>
               </div>
               <button class="btn btn-ghost" type="submit" style="color:var(--danger);border-color:var(--danger);">
                 Restaurar Dados Agora
@@ -2175,9 +2185,25 @@ function attachEvents() {
     document.querySelector("#backupModalCancel")?.addEventListener("click", closeBackup);
     bindOverlayClose("#backupModalBackdrop", closeBackup);
 
+    const useBackupPassword = document.querySelector("#useBackupPassword");
+    const backupPasswordInput = document.querySelector('#exportForm input[name="backup_password"]');
+    if (useBackupPassword && backupPasswordInput) {
+      backupPasswordInput.disabled = !useBackupPassword.checked;
+      useBackupPassword.addEventListener("change", () => {
+        backupPasswordInput.disabled = !useBackupPassword.checked;
+        if (!useBackupPassword.checked) {
+          backupPasswordInput.value = "";
+        } else {
+          backupPasswordInput.focus();
+        }
+      });
+    }
+
     document.querySelector("#exportForm")?.addEventListener("submit", async (e) => {
       e.preventDefault();
-      const password = new FormData(e.currentTarget).get("password");
+      const password = useBackupPassword?.checked
+        ? new FormData(e.currentTarget).get("backup_password")
+        : "";
       try {
         const res = await fetch("/api/admin/backup/export", {
           method: "POST",
@@ -2217,7 +2243,7 @@ function attachEvents() {
         await api("/api/admin/backup/restore", {
           method: "POST",
           body: JSON.stringify({
-            password: data.get("password"),
+            password: data.get("backup_password"),
             backup: backupText,
           }),
         });
@@ -2226,7 +2252,18 @@ function attachEvents() {
         await loadData();
         render();
       } catch (err) {
-        alert("Erro na restauração: " + err.message);
+        const restoreMessages = {
+          backup_password_required: "Este backup foi protegido por senha. Informe a senha usada no download.",
+          backup_wrong_password: "Senha do backup incorreta. Confira e tente novamente.",
+          backup_key_mismatch: "Este backup foi criado com outra chave mestra (ou tem uma senha). Informe a senha do backup ou restaure no mesmo servidor em que ele foi gerado.",
+          backup_invalid: "O arquivo não é um backup válido do OpenPass ou está corrompido.",
+          backup_unsupported: "Este backup usa um formato não suportado por esta versão do OpenPass.",
+          backup_restore_failed: "Não foi possível restaurar o backup. Nenhum dado foi alterado; tente novamente.",
+        };
+        alert(restoreMessages[err.message] || ("Erro na restauração: " + err.message));
+        if (err.message === "backup_password_required" || err.message === "backup_wrong_password") {
+          form.querySelector('input[name="backup_password"]')?.focus();
+        }
       }
     });
   }

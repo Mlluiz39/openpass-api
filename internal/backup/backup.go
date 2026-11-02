@@ -16,6 +16,8 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"log"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -33,6 +35,19 @@ const (
 	backupSaltBytes  = 16
 	backupKeyBytes   = 32
 )
+
+// Restore failures are classified so the panel can tell the user what to fix
+// instead of showing one generic error for every case.
+var (
+	ErrInvalidBackup    = errors.New("invalid backup")
+	ErrUnsupportedKDF   = errors.New("unsupported backup kdf")
+	ErrPasswordRequired = errors.New("backup password required")
+	ErrWrongPassword    = errors.New("wrong backup password")
+	ErrKeyMismatch      = errors.New("backup key mismatch")
+	ErrRestoreFailed    = errors.New("backup restore failed")
+)
+
+var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
 
 // backupTables are exported in this order. Queries are owner-scoped;
 // entries are scoped through their vault (they have no owner_id of their own).
@@ -92,6 +107,11 @@ type encryptedDocument struct {
 	Salt       string `json:"salt,omitempty"`
 	Iterations int    `json:"iterations,omitempty"`
 	Ciphertext string `json:"ciphertext"`
+	// Protected records whether the exporter used a user-chosen password.
+	// It is only a hint for error messages: the AES-GCM tag still decides
+	// whether a key is right, so tampering with this flag cannot open a
+	// backup without the correct password.
+	Protected bool `json:"protected,omitempty"`
 }
 
 func New(database *sql.DB, appSecret string) *Service {
@@ -126,6 +146,7 @@ func (s *Service) Export(ctx context.Context, ownerID, password string) (File, e
 		Salt:       base64.RawURLEncoding.EncodeToString(salt),
 		Iterations: BackupIterations,
 		Ciphertext: ciphertext,
+		Protected:  strings.TrimSpace(password) != "",
 	}
 	content, err := json.MarshalIndent(envelope, "", "  ")
 	if err != nil {
@@ -139,36 +160,68 @@ func (s *Service) Export(ctx context.Context, ownerID, password string) (File, e
 // Restore replaces the restoring user's data with the snapshot contents.
 // Rows carrying another owner are re-owned: every inserted owner_id is
 // forced to ownerID, so a crafted backup can never inject rows into a
-// different account.
+// different account. Entries and audit rows are also checked against the
+// vaults and API keys contained in the same snapshot.
 func (s *Service) Restore(ctx context.Context, ownerID string, content []byte, password string) error {
+	raw := bytes.TrimPrefix(bytes.TrimSpace(content), utf8BOM)
 	var envelope encryptedDocument
-	if err := json.Unmarshal(bytes.TrimSpace(content), &envelope); err != nil {
-		return err
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidBackup, err)
 	}
 	if envelope.Format != FormatVersion || envelope.Ciphertext == "" {
-		return errors.New("invalid backup format")
+		return ErrInvalidBackup
+	}
+	// A protected backup cannot be opened with the app secret. Tell the
+	// panel it needs a password before spending a PBKDF2 round. The flag is
+	// only a hint: the AES-GCM tag below still decides whether a key is
+	// right, so a tampered flag cannot bypass the password.
+	if envelope.Protected && strings.TrimSpace(password) == "" {
+		return ErrPasswordRequired
 	}
 	plaintext, err := s.decryptEnvelope(envelope, password)
 	if err != nil {
-		return err
+		if errors.Is(err, ErrUnsupportedKDF) || errors.Is(err, ErrInvalidBackup) {
+			return err
+		}
+		// A non-empty password may be a browser autofill (or a typo). When
+		// the file is not marked as password-protected, the exporter used
+		// the app secret; retrying with it is safe because the app secret
+		// cannot open a file that really has a password.
+		if strings.TrimSpace(password) != "" && !envelope.Protected {
+			if fallback, fallbackErr := s.decryptEnvelope(envelope, ""); fallbackErr == nil {
+				plaintext, err = fallback, nil
+			}
+		}
+		if err != nil {
+			if strings.TrimSpace(password) == "" {
+				return fmt.Errorf("%w: %v", ErrKeyMismatch, err)
+			}
+			return fmt.Errorf("%w: %v", ErrWrongPassword, err)
+		}
 	}
 	var doc document
-	if err := json.Unmarshal([]byte(plaintext), &doc); err != nil {
-		return err
+	decoder := json.NewDecoder(strings.NewReader(plaintext))
+	// Keep numbers as json.Number so coerceValue can preserve integer
+	// columns exactly instead of going through float64.
+	decoder.UseNumber()
+	if err := decoder.Decode(&doc); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidBackup, err)
 	}
 	if doc.Format != FormatVersion {
-		return errors.New("invalid backup payload")
+		return ErrInvalidBackup
 	}
+	vaultIDs := rowIDs(doc.Tables["vaults"])
+	keyIDs := rowIDs(doc.Tables["api_keys"])
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %v", ErrRestoreFailed, err)
 	}
 	defer tx.Rollback()
 
 	for _, table := range restoreDeleteOrder {
 		if _, err := tx.ExecContext(ctx, table.query, ownerID); err != nil {
-			return err
+			return fmt.Errorf("%w: %v", ErrRestoreFailed, err)
 		}
 	}
 	for _, table := range restoreInsertOrder {
@@ -178,22 +231,50 @@ func (s *Service) Restore(ctx context.Context, ownerID string, content []byte, p
 		}
 		columns, err := tableColumns(ctx, tx, table)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %v", ErrRestoreFailed, err)
 		}
 		reown := table != "entries"
 		for _, row := range rows {
 			if reown {
 				row["owner_id"] = ownerID
 			}
+			switch table {
+			case "entries":
+				vaultID, _ := row["vault_id"].(string)
+				if !vaultIDs[vaultID] {
+					return fmt.Errorf("%w: entry references a vault outside the snapshot", ErrInvalidBackup)
+				}
+			case "api_audit_logs":
+				if keyID, ok := row["api_key_id"].(string); ok && keyID != "" && !keyIDs[keyID] {
+					return fmt.Errorf("%w: audit row references an API key outside the snapshot", ErrInvalidBackup)
+				}
+			}
 			if err := insertRow(ctx, tx, table, columns, row); err != nil {
-				return err
+				return fmt.Errorf("%w: %v", ErrRestoreFailed, err)
 			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return err
+		return fmt.Errorf("%w: %v", ErrRestoreFailed, err)
 	}
-	return s.record(ctx, ownerID, "restore-"+time.Now().UTC().Format("20060102-150405"), len(content), "restored")
+	// The data is already committed at this point: a history-row failure
+	// must not turn a successful restore into an error for the user.
+	if err := s.record(ctx, ownerID, "restore-"+time.Now().UTC().Format("20060102-150405"), len(content), "restored"); err != nil {
+		log.Printf("backup restore history for user %s: %v", ownerID, err)
+	}
+	return nil
+}
+
+// rowIDs collects the primary keys a snapshot carries, so rows from related
+// tables can be checked against the same snapshot.
+func rowIDs(rows []map[string]any) map[string]bool {
+	ids := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		if id, ok := row["id"].(string); ok && id != "" {
+			ids[id] = true
+		}
+	}
+	return ids
 }
 
 func (s *Service) RegisterAdminRoutes(mux *http.ServeMux, require func(http.Handler) http.Handler) {
@@ -250,10 +331,31 @@ func (s *Service) RestoreHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.Restore(r.Context(), user.ID, []byte(body.Backup), body.Password); err != nil {
-		httpjson.Error(w, http.StatusBadRequest, "backup_restore_failed")
+		code, status := ErrorCode(err)
+		log.Printf("backup restore failed for user %s: %v", user.ID, err)
+		httpjson.Error(w, status, code)
 		return
 	}
 	httpjson.Write(w, http.StatusOK, map[string]any{"restored": true})
+}
+
+// ErrorCode maps a Restore error to the public code and HTTP status. Internal
+// failures stay generic so database details never reach the client.
+func ErrorCode(err error) (string, int) {
+	switch {
+	case errors.Is(err, ErrPasswordRequired):
+		return "backup_password_required", http.StatusBadRequest
+	case errors.Is(err, ErrWrongPassword):
+		return "backup_wrong_password", http.StatusBadRequest
+	case errors.Is(err, ErrKeyMismatch):
+		return "backup_key_mismatch", http.StatusBadRequest
+	case errors.Is(err, ErrUnsupportedKDF):
+		return "backup_unsupported", http.StatusBadRequest
+	case errors.Is(err, ErrInvalidBackup):
+		return "backup_invalid", http.StatusBadRequest
+	default:
+		return "backup_restore_failed", http.StatusInternalServerError
+	}
 }
 
 func (s *Service) ListHandler(w http.ResponseWriter, r *http.Request) {
@@ -314,8 +416,18 @@ func (s *Service) collect(ctx context.Context, ownerID string) (document, error)
 		Counts:    map[string]int{},
 		Meta:      map[string]string{"source": "openpass"},
 	}
+	// One repeatable-read snapshot for every table: otherwise a vault or API
+	// key created between two queries can leave entries/audit rows pointing
+	// at a parent that never made it into the file, and the restore would
+	// fail on a foreign key.
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return document{}, err
+	}
+	defer tx.Rollback()
+
 	for _, table := range backupTables {
-		rows, err := s.db.QueryContext(ctx, table.query, ownerID)
+		rows, err := tx.QueryContext(ctx, table.query, ownerID)
 		if err != nil {
 			return document{}, err
 		}
@@ -363,40 +475,48 @@ func normalizeValue(value any) any {
 	}
 }
 
-func tableColumns(ctx context.Context, tx *sql.Tx, table string) ([]string, error) {
+// tableColumn is the name plus the PostgreSQL type of a column. The type is
+// needed because encoding/json decodes every number into float64; coercing
+// integral values to int64 keeps integer columns exact.
+type tableColumn struct {
+	name     string
+	dataType string
+}
+
+func tableColumns(ctx context.Context, tx *sql.Tx, table string) ([]tableColumn, error) {
 	// current_schema() instead of a hard-coded "public": tests run with a
 	// per-test search_path so tables live in a scratch schema.
 	rows, err := tx.QueryContext(ctx,
-		`SELECT column_name FROM information_schema.columns
+		`SELECT column_name, data_type FROM information_schema.columns
 		 WHERE table_schema = current_schema() AND table_name = $1
 		 ORDER BY ordinal_position`, table)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var columns []string
+	var columns []tableColumn
 	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
+		var column tableColumn
+		if err := rows.Scan(&column.name, &column.dataType); err != nil {
 			return nil, err
 		}
-		columns = append(columns, name)
+		columns = append(columns, column)
 	}
 	return columns, rows.Err()
 }
 
-func insertRow(ctx context.Context, tx *sql.Tx, table string, columns []string, row map[string]any) error {
+func insertRow(ctx context.Context, tx *sql.Tx, table string, columns []tableColumn, row map[string]any) error {
 	var names []string
 	var placeholders []string
 	var args []any
 	for _, column := range columns {
-		value, ok := row[column]
+		value, ok := row[column.name]
 		if !ok {
 			continue
 		}
-		names = append(names, column)
+		names = append(names, column.name)
 		placeholders = append(placeholders, fmt.Sprintf("$%d", len(args)+1))
-		args = append(args, value)
+		args = append(args, coerceValue(value, column.dataType))
 	}
 	if len(names) == 0 {
 		return nil
@@ -404,6 +524,38 @@ func insertRow(ctx context.Context, tx *sql.Tx, table string, columns []string, 
 	query := "INSERT INTO " + table + "(" + strings.Join(names, ",") + ") VALUES(" + strings.Join(placeholders, ",") + ")"
 	_, err := tx.ExecContext(ctx, query, args...)
 	return err
+}
+
+// coerceValue adapts a JSON-decoded value to the PostgreSQL column type.
+// encoding/json decodes every number as float64, and pgx would encode that
+// into an integer column by truncating, silently losing precision above 2^53
+// and accepting fractional values. Integral JSON numbers become int64 so
+// integer columns round-trip exactly. Floating-point columns stay float64.
+func coerceValue(value any, dataType string) any {
+	switch dataType {
+	case "smallint", "integer", "bigint":
+		switch v := value.(type) {
+		case json.Number:
+			if integer, err := v.Int64(); err == nil {
+				return integer
+			}
+			if number, err := v.Float64(); err == nil && number == math.Trunc(number) &&
+				number >= float64(-1<<63) && number < float64(1<<63) {
+				return int64(number)
+			}
+		case float64:
+			if v == math.Trunc(v) && v >= float64(-1<<63) && v < float64(1<<63) {
+				return int64(v)
+			}
+		}
+	case "real", "double precision", "numeric":
+		if number, ok := value.(json.Number); ok {
+			if parsed, err := number.Float64(); err == nil {
+				return parsed
+			}
+		}
+	}
+	return value
 }
 
 func (s *Service) record(ctx context.Context, ownerID, filename string, size int, status string) error {
@@ -429,14 +581,14 @@ func (s *Service) decryptEnvelope(envelope encryptedDocument, password string) (
 		return box.DecryptString(envelope.Ciphertext)
 	}
 	if envelope.KDF != BackupKDF {
-		return "", errors.New("unsupported backup kdf")
+		return "", fmt.Errorf("%w: %s", ErrUnsupportedKDF, envelope.KDF)
 	}
 	if envelope.Iterations <= 0 || envelope.Salt == "" {
-		return "", errors.New("invalid backup kdf parameters")
+		return "", fmt.Errorf("%w: invalid kdf parameters", ErrInvalidBackup)
 	}
 	salt, err := base64.RawURLEncoding.DecodeString(envelope.Salt)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: invalid salt: %v", ErrInvalidBackup, err)
 	}
 	key := pbkdf2Key([]byte(s.passphrase(password)), salt, envelope.Iterations, backupKeyBytes, sha256.New)
 	return decryptWithKey(key, envelope.Ciphertext)

@@ -175,6 +175,11 @@ install prompt.
   the database.
 - Set `POSTGRES_PASSWORD`, `OPENPASS_ADMIN_PASSWORD` and (optionally)
   `OPENPASS_SECRET_KEY` in `.env`, outside the repository.
+- If a reverse proxy sits in front, raise its request body limit for
+  `/api/admin/backup/restore`: the whole `.opbackup` file travels as a JSON
+  string inside the body. Nginx defaults to 1 MB, e.g. set
+  `client_max_body_size 32m;`. A 413 here shows up in the panel as a failed
+  restore before the request reaches the API.
 - Put Nginx, Caddy, Cloudflare Tunnel, or another HTTPS layer in front.
 
 Example systemd unit when **not** using Docker
@@ -298,18 +303,31 @@ The panel has a Backup tab for `.opbackup` files. Backups are **per user**:
 an export contains only the exporting account's rows.
 
 - Export with an optional password. If the password is empty, the app secret
-  is used.
+  is used. A password-protected file is marked `"protected": true` so the panel
+  can ask for the password instead of failing silently.
 - Restore needs the same password or the same app secret, and only replaces
-  the restoring user's data (other accounts are untouched).
-- The backup is a logical JSON snapshot encrypted with AES-GCM.
+  the restoring user's data (other accounts are untouched). If a non-empty
+  password does not open a file that is **not** marked as password-protected,
+  the API retries with the app secret: a password-manager autofill or a typo
+  cannot lock you out of a backup that never had a password. This does not
+  weaken protected files, because the app secret cannot decrypt them.
+- The backup is a logical JSON snapshot encrypted with AES-GCM. Passwords go
+  through PBKDF2-SHA256 (600 000 iterations); the panel never stores them.
+- Restore errors are specific: `backup_password_required` (the file has a
+  password and none was sent), `backup_wrong_password`, `backup_key_mismatch`
+  (the file was made with another app secret), `backup_invalid` (not a backup
+  or corrupted) and `backup_unsupported`. None of these paths bypass the
+  encryption: a backup protected by a password still needs that password.
 
 The app secret is also required to decrypt the secret values and API keys
 inside a restored snapshot, **even when the backup has a password**. Keep
 that key in a separate safe place; a backup password only protects the outer
-file.
+file. An empty-password backup therefore only opens on a server that holds the
+same `OPENPASS_SECRET_KEY` / `OPENPASS_SECRET_FILE`.
 
 To restore, choose the downloaded file in **Restaurar backup** and enter its
-password if one was used.
+password if one was used. If the file was downloaded without a password, leave
+the field empty.
 
 ## Environment variables
 

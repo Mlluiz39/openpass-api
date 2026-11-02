@@ -2,10 +2,17 @@ package backup
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	opdb "github.com/openpass/api/internal/db"
 	"github.com/openpass/api/internal/secure"
@@ -71,6 +78,23 @@ func TestExportIsEncryptedAndRestoreRecoversData(t *testing.T) {
 	if owner != testOwnerID {
 		t.Fatalf("restored vault owner = %q, want %q", owner, testOwnerID)
 	}
+
+	// Integer columns must survive the JSON round-trip. Before coerceValue,
+	// encoding/json turned these numbers into float64 and pgx failed to
+	// encode them into PostgreSQL INTEGER columns.
+	var rateLimit, active, statusCode, duration int64
+	if err := target.QueryRow(`SELECT rate_limit_rpm, is_active FROM api_keys WHERE id = 'key-1'`).Scan(&rateLimit, &active); err != nil {
+		t.Fatalf("restored api key integers: %v", err)
+	}
+	if rateLimit != 60 || active != 1 {
+		t.Fatalf("restored api key integers = (%d, %d), want (60, 1)", rateLimit, active)
+	}
+	if err := target.QueryRow(`SELECT status_code, duration_ms FROM api_audit_logs WHERE id = 'log-1'`).Scan(&statusCode, &duration); err != nil {
+		t.Fatalf("restored audit integers: %v", err)
+	}
+	if statusCode != 200 || duration != 3 {
+		t.Fatalf("restored audit integers = (%d, %d), want (200, 3)", statusCode, duration)
+	}
 }
 
 // A snapshot imported by user A must never land in user B's account: Restore
@@ -119,8 +143,166 @@ func TestRestoreRejectsWrongPassword(t *testing.T) {
 
 	target := testDB(t)
 	restoreService := New(target, "app-secret")
-	if err := restoreService.Restore(context.Background(), testOwnerID, file.Content, "wrong-pass"); err == nil {
-		t.Fatalf("Restore() with wrong password succeeded")
+	err = restoreService.Restore(context.Background(), testOwnerID, file.Content, "wrong-pass")
+	if !errors.Is(err, ErrWrongPassword) {
+		t.Fatalf("Restore() error = %v, want ErrWrongPassword", err)
+	}
+}
+
+func TestRestoreWithoutPasswordOnProtectedBackupAsksForOne(t *testing.T) {
+	source := testDB(t)
+	insertSampleData(t, source)
+
+	service := New(source, "app-secret")
+	file, err := service.Export(context.Background(), testOwnerID, "backup-pass")
+	if err != nil {
+		t.Fatalf("Export() error = %v", err)
+	}
+
+	target := testDB(t)
+	restoreService := New(target, "app-secret")
+	err = restoreService.Restore(context.Background(), testOwnerID, file.Content, "")
+	if !errors.Is(err, ErrPasswordRequired) {
+		t.Fatalf("Restore() error = %v, want ErrPasswordRequired", err)
+	}
+}
+
+func TestRestoreReportsAppSecretMismatch(t *testing.T) {
+	source := testDB(t)
+	insertSampleData(t, source)
+
+	file, err := New(source, "app-secret-a").Export(context.Background(), testOwnerID, "")
+	if err != nil {
+		t.Fatalf("Export() error = %v", err)
+	}
+
+	target := testDB(t)
+	restoreService := New(target, "app-secret-b")
+	err = restoreService.Restore(context.Background(), testOwnerID, file.Content, "")
+	if !errors.Is(err, ErrKeyMismatch) {
+		t.Fatalf("Restore() error = %v, want ErrKeyMismatch", err)
+	}
+}
+
+func TestRestoreFallsBackToAppSecretWhenPasswordIsNotTheKey(t *testing.T) {
+	source := testDB(t)
+	insertSampleData(t, source)
+
+	file, err := New(source, "app-secret").Export(context.Background(), testOwnerID, "")
+	if err != nil {
+		t.Fatalf("Export() error = %v", err)
+	}
+
+	target := testDB(t)
+	testOwner(t, target, testOwnerID)
+	// Simulates a password manager autofilling the account password into the
+	// "backup password" field. The file was exported with the app secret, so
+	// restore must still open it.
+	err = New(target, "app-secret").Restore(context.Background(), testOwnerID, file.Content, "autofilled-login-password")
+	if err != nil {
+		t.Fatalf("Restore() with autofilled password error = %v", err)
+	}
+	var count int
+	if err := target.QueryRow(`SELECT COUNT(*) FROM vaults WHERE owner_id = $1`, testOwnerID).Scan(&count); err != nil {
+		t.Fatalf("count restored vaults: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("restored vaults = %d, want 1", count)
+	}
+}
+
+func TestRestoreAcceptsUTF8BOM(t *testing.T) {
+	source := testDB(t)
+	insertSampleData(t, source)
+
+	file, err := New(source, "app-secret").Export(context.Background(), testOwnerID, "")
+	if err != nil {
+		t.Fatalf("Export() error = %v", err)
+	}
+	withBOM := append(append([]byte{}, utf8BOM...), file.Content...)
+
+	target := testDB(t)
+	testOwner(t, target, testOwnerID)
+	if err := New(target, "app-secret").Restore(context.Background(), testOwnerID, withBOM, ""); err != nil {
+		t.Fatalf("Restore() with BOM error = %v", err)
+	}
+}
+
+func TestExportMarksPasswordProtectedBackups(t *testing.T) {
+	database := testDB(t)
+	insertSampleData(t, database)
+	service := New(database, "app-secret")
+
+	protected, err := service.Export(context.Background(), testOwnerID, "backup-pass")
+	if err != nil {
+		t.Fatalf("Export(protected) error = %v", err)
+	}
+	var envelope encryptedDocument
+	if err := json.Unmarshal(protected.Content, &envelope); err != nil {
+		t.Fatalf("unmarshal protected envelope: %v", err)
+	}
+	if !envelope.Protected {
+		t.Fatalf("Protected = false for a password-protected backup")
+	}
+
+	open, err := service.Export(context.Background(), testOwnerID, "")
+	if err != nil {
+		t.Fatalf("Export(open) error = %v", err)
+	}
+	var openEnvelope encryptedDocument
+	if err := json.Unmarshal(open.Content, &openEnvelope); err != nil {
+		t.Fatalf("unmarshal open envelope: %v", err)
+	}
+	if openEnvelope.Protected {
+		t.Fatalf("Protected = true for an app-secret backup")
+	}
+}
+
+// TestCoerceValue pins JSON number coercion for PostgreSQL integer columns.
+func TestCoerceValue(t *testing.T) {
+	cases := []struct {
+		name     string
+		value    any
+		dataType string
+		want     any
+	}{
+		{"integer", json.Number("60"), "integer", int64(60)},
+		{"bigint", json.Number("3"), "bigint", int64(3)},
+		{"smallint", json.Number("1"), "smallint", int64(1)},
+		{"integral decimal", json.Number("60.0"), "integer", int64(60)},
+		{"exponent", json.Number("6e1"), "integer", int64(60)},
+		{"float column keeps float", json.Number("60.5"), "double precision", 60.5},
+		{"text unchanged", "Production", "text", "Production"},
+		{"defensive float64", float64(60), "integer", int64(60)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := coerceValue(tc.value, tc.dataType); got != tc.want {
+				t.Fatalf("coerceValue(%v, %q) = %#v, want %#v", tc.value, tc.dataType, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestErrorCode(t *testing.T) {
+	cases := []struct {
+		err    error
+		code   string
+		status int
+	}{
+		{ErrPasswordRequired, "backup_password_required", http.StatusBadRequest},
+		{fmt.Errorf("%w: detail", ErrWrongPassword), "backup_wrong_password", http.StatusBadRequest},
+		{fmt.Errorf("%w: detail", ErrKeyMismatch), "backup_key_mismatch", http.StatusBadRequest},
+		{fmt.Errorf("%w: detail", ErrUnsupportedKDF), "backup_unsupported", http.StatusBadRequest},
+		{fmt.Errorf("%w: detail", ErrInvalidBackup), "backup_invalid", http.StatusBadRequest},
+		{fmt.Errorf("%w: detail", ErrRestoreFailed), "backup_restore_failed", http.StatusInternalServerError},
+		{errors.New("other"), "backup_restore_failed", http.StatusInternalServerError},
+	}
+	for _, tc := range cases {
+		code, status := ErrorCode(tc.err)
+		if code != tc.code || status != tc.status {
+			t.Fatalf("ErrorCode(%v) = (%q, %d), want (%q, %d)", tc.err, code, status, tc.code, tc.status)
+		}
 	}
 }
 
@@ -205,6 +387,43 @@ func TestClearHistoryRemovesBackupRecordsOnly(t *testing.T) {
 	}
 }
 
+// A crafted snapshot must not be able to attach entries to another account's
+// vault: the entry's vault_id has to be one of the vaults in the same file.
+func TestRestoreRejectsEntryForForeignVault(t *testing.T) {
+	source := testDB(t)
+	insertSampleData(t, source)
+	service := New(source, "app-secret")
+	doc, err := service.collect(context.Background(), testOwnerID)
+	if err != nil {
+		t.Fatalf("collect() error = %v", err)
+	}
+	if len(doc.Tables["entries"]) == 0 {
+		t.Fatalf("sample data has no entries")
+	}
+	doc.Tables["entries"][0]["vault_id"] = "other-vault"
+	content := encryptDocumentForTest(t, doc, "backup-pass")
+
+	target := testDB(t)
+	testOwner(t, target, testOwnerID)
+	testOwner(t, target, "other-user")
+	if _, err := target.Exec(`INSERT INTO vaults(id, owner_id, name, description, created_at, updated_at)
+		VALUES('other-vault', 'other-user', 'Other data', '', '2026-01-02T03:04:05Z', '2026-01-02T03:04:05Z')`); err != nil {
+		t.Fatalf("insert other user's vault: %v", err)
+	}
+
+	err = New(target, "app-secret").Restore(context.Background(), testOwnerID, content, "backup-pass")
+	if !errors.Is(err, ErrInvalidBackup) {
+		t.Fatalf("Restore() error = %v, want ErrInvalidBackup", err)
+	}
+	var foreignEntries int
+	if err := target.QueryRow(`SELECT COUNT(*) FROM entries WHERE vault_id = 'other-vault'`).Scan(&foreignEntries); err != nil {
+		t.Fatalf("count foreign entries: %v", err)
+	}
+	if foreignEntries != 0 {
+		t.Fatalf("entries injected into another user's vault = %d, want 0", foreignEntries)
+	}
+}
+
 func testDB(t *testing.T) *sql.DB {
 	t.Helper()
 	return opdb.OpenTest(t)
@@ -242,4 +461,39 @@ VALUES('log-1', 'key-1', 'owner-1', 'op_live_abcd1234', 'GET', '/api/v1/vaults',
 func legacyEncryptForTest(password, plaintext string) (string, error) {
 	box := secure.NewBox(password)
 	return box.EncryptString(plaintext)
+}
+
+// encryptDocumentForTest builds a password-protected envelope with a low
+// iteration count so tampering tests stay fast.
+func encryptDocumentForTest(t *testing.T, doc document, password string) []byte {
+	t.Helper()
+	plaintext, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("marshal document: %v", err)
+	}
+	salt := make([]byte, backupSaltBytes)
+	if _, err := rand.Read(salt); err != nil {
+		t.Fatalf("salt: %v", err)
+	}
+	const iterations = 1000
+	key := pbkdf2Key([]byte(password), salt, iterations, backupKeyBytes, sha256.New)
+	ciphertext, err := encryptWithKey(key, string(plaintext))
+	if err != nil {
+		t.Fatalf("encrypt document: %v", err)
+	}
+	envelope := encryptedDocument{
+		Format:     FormatVersion,
+		Version:    1,
+		CreatedAt:  time.Now().UTC().Format(time.RFC3339),
+		KDF:        BackupKDF,
+		Salt:       base64.RawURLEncoding.EncodeToString(salt),
+		Iterations: iterations,
+		Ciphertext: ciphertext,
+		Protected:  true,
+	}
+	content, err := json.Marshal(envelope)
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+	return content
 }

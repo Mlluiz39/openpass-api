@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -136,8 +137,14 @@ func registerBackupRoutes(mux *http.ServeMux, backups *backup.Service, keys *api
 			httpjson.Error(w, http.StatusBadRequest, "invalid_json")
 			return
 		}
+		if strings.TrimSpace(body.Backup) == "" {
+			httpjson.Error(w, http.StatusBadRequest, "backup_required")
+			return
+		}
 		if err := backups.Restore(r.Context(), key.OwnerID, []byte(body.Backup), body.Password); err != nil {
-			httpjson.Error(w, http.StatusBadRequest, "backup_restore_failed")
+			code, status := backup.ErrorCode(err)
+			log.Printf("backup restore failed for owner %s: %v", key.OwnerID, err)
+			httpjson.Error(w, status, code)
 			return
 		}
 		httpjson.Write(w, http.StatusOK, map[string]any{"restored": true})
