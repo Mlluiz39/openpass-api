@@ -37,11 +37,20 @@ fi
 # and restarted. This is the primary path on the VPS.
 if [ -f docker-compose.yml ] && command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
   echo "==> Subindo Postgres (docker compose)..."
-  docker compose up -d db
+  docker compose up -d --wait db
 
   if [ "${SKIP_TESTS:-0}" != "1" ]; then
     echo "==> Rodando testes (contra o Postgres do compose)..."
-    go test ./...
+    example_test_url='postgres://openpass:openpass@localhost:5432/openpass?sslmode=disable'
+    if [[ -z "${OPENPASS_TEST_DATABASE_URL:-}" || "$OPENPASS_TEST_DATABASE_URL" == "$example_test_url" ]]; then
+      # pgx reads connection fields from the environment. This keeps passwords
+      # containing URL delimiters intact and out of the command line.
+      export PGHOST=127.0.0.1 PGPORT="${POSTGRES_PORT:-5432}"
+      export PGUSER="${POSTGRES_USER:-openpass}" PGDATABASE="${POSTGRES_DB:-openpass}"
+      export PGPASSWORD="${POSTGRES_PASSWORD:?Defina POSTGRES_PASSWORD no .env}"
+      export OPENPASS_TEST_DATABASE_URL='sslmode=disable'
+    fi
+    go test -count=1 ./...
   else
     echo "==> SKIP_TESTS=1, testes ignorados."
   fi
