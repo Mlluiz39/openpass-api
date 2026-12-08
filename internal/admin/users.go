@@ -94,7 +94,7 @@ func (s *Service) CreateUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	temporary := ""
-	password := strings.TrimSpace(body.Password)
+	password := body.Password
 	if password == "" {
 		generated, err := randomHex(8)
 		if err != nil {
@@ -104,7 +104,7 @@ func (s *Service) CreateUser(w http.ResponseWriter, r *http.Request) {
 		password = generated
 		temporary = generated
 	}
-	if len(password) < 6 {
+	if len(strings.TrimSpace(password)) < 6 {
 		httpjson.Error(w, http.StatusBadRequest, "a senha deve ter pelo menos 6 caracteres")
 		return
 	}

@@ -567,8 +567,7 @@ func (s *Service) RecoverPassword(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) setNewPassword(ctx context.Context, userID, newPassword string) error {
-	newPassword = strings.TrimSpace(newPassword)
-	if len(newPassword) < 6 {
+	if len(strings.TrimSpace(newPassword)) < 6 {
 		return errors.New("a nova senha deve ter pelo menos 6 caracteres")
 	}
 	hash, err := secure.HashPassword(newPassword)

@@ -1638,18 +1638,7 @@ function attachEvents() {
   
   document.querySelector("#btnLogout")?.addEventListener("click", async () => {
     await api("/api/admin/logout", { method: "POST", body: "{}" });
-    state.user = null;
-    state.users = [];
-    state.usersModalOpen = false;
-    state.apiKeysModalOpen = false;
-    state.apiKeys = [];
-    state.apiKeyCreated = null;
-    state.chromeImportModalOpen = false;
-    state.chromeImportResult = null;
-    state.totp = {};
-    state.generatorModalOpen = false;
-    state.generatorResult = null;
-    renderLogin();
+    window.location.reload();
   });
 
   document.querySelector("#btnNewItem")?.addEventListener("click", openNewItemModal);

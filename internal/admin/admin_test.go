@@ -144,7 +144,7 @@ func TestChangePasswordAndLogin(t *testing.T) {
 
 	// Correct change.
 	rec = callAuthed(t, service, cookie, http.MethodPost, "/api/admin/change-password",
-		`{"current_password":"initial-pass","new_password":"new-strong-pass"}`, service.ChangePassword)
+		`{"current_password":"initial-pass","new_password":" new-strong-pass "}`, service.ChangePassword)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
 	}
@@ -156,7 +156,7 @@ func TestChangePasswordAndLogin(t *testing.T) {
 	if got.Code != http.StatusUnauthorized {
 		t.Fatalf("old password status = %d, want 401", got.Code)
 	}
-	req = httptest.NewRequest(http.MethodPost, "/api/admin/login", strings.NewReader(`{"email":"`+adminEmail+`","password":"new-strong-pass"}`))
+	req = httptest.NewRequest(http.MethodPost, "/api/admin/login", strings.NewReader(`{"email":"`+adminEmail+`","password":" new-strong-pass "}`))
 	got = httptest.NewRecorder()
 	service.Login(got, req)
 	if got.Code != http.StatusOK {

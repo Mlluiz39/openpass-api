@@ -68,19 +68,24 @@ async function api(path, { method = "GET", body, query } = {}) {
 
 // A submitted form is remembered until the page settles, so the save banner
 // can appear on the page the browser actually lands on.
-const PENDING_KEY = "pendingSave";
-
-async function setPending(pending) {
-  await chrome.storage.session.set({ [PENDING_KEY]: pending });
+function pendingKey(tabId) {
+  return `pendingSave:${tabId}`;
 }
 
-async function takePending(origin) {
-  const { [PENDING_KEY]: pending } = await chrome.storage.session.get(PENDING_KEY);
+async function setPending({ pending }, sender) {
+  if (sender.tab?.id == null || sender.origin !== pending.origin) return;
+  const cfg = await getConfig();
+  if (!cfg.askToSave) return;
+  await chrome.storage.session.set({ [pendingKey(sender.tab.id)]: pending });
+}
+
+async function takePending(_msg, sender) {
+  if (sender.tab?.id == null || sender.frameId !== 0) return null;
+  const key = pendingKey(sender.tab.id);
+  const { [key]: pending } = await chrome.storage.session.get(key);
   if (!pending) return null;
-  await chrome.storage.session.remove(PENDING_KEY);
-  // Only offer the banner on the same site the credentials were typed into.
-  if (pending.origin && origin && pending.origin !== origin) return null;
-  return pending;
+  await chrome.storage.session.remove(key);
+  return sender.origin === pending.origin ? pending : null;
 }
 
 // -------------------------------------------------------------- operations
@@ -105,7 +110,7 @@ function entryNameFor(rawUrl) {
 
 async function saveLogin({ url, username, password, vaultId }) {
   const payload = {
-    path: entryNameFor(url),
+    path: username ? `${entryNameFor(url)} (${username})` : entryNameFor(url),
     type: "login",
     value: password,
     metadata: { url, username },
@@ -169,7 +174,7 @@ const handlers = {
   getCode: async ({ entryId }) => getCode(entryId),
   generatePassword: async ({ options }) => generatePassword(options),
   testConnection,
-  takePending: async ({ origin }) => takePending(origin),
+  takePending,
   setPending,
   fillTab: async ({ tabId, entryId, username, password }) => {
     await chrome.tabs.sendMessage(tabId, {
@@ -201,27 +206,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   return true; // keep the channel open for the async response
 });
 
-// A visitor lands on the page a form submitted to; hand the content script the
-// pending credentials so it can offer to save them.
-chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
-  if (info.status !== "complete" || !tab.url) return;
-  const cfg = await getConfig();
-  if (!cfg.askToSave) return;
-
-  let origin;
-  try {
-    origin = new URL(tab.url).origin;
-  } catch {
-    return;
-  }
-
-  const { [PENDING_KEY]: pending } = await chrome.storage.session.get(PENDING_KEY);
-  if (!pending || pending.origin !== origin) return;
-
-  try {
-    await chrome.tabs.sendMessage(tabId, { type: "showSaveBanner", pending });
-  } catch {
-    // No content script on this page (chrome://, PDF viewer, ...): leave the
-    // pending save for the next page that can host the banner.
-  }
+chrome.tabs.onRemoved.addListener((tabId) => {
+  chrome.storage.session.remove(pendingKey(tabId));
 });

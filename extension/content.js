@@ -387,8 +387,6 @@
       return;
     }
 
-    if (matches.length) return; // another login exists for this site: leave it alone
-
     showBanner({
       title: "Salvar login no OpenPass?",
       lines: [pending.username || "sem usuário", new URL(pending.url).hostname],
@@ -464,10 +462,6 @@
       sendResponse({ ok });
       return true;
     }
-    if (msg?.type === "showSaveBanner") {
-      offerSave(msg.pending).then(() => sendResponse({ ok: true }));
-      return true;
-    }
     if (msg?.type === "getConfig") {
       sendResponse(config);
       return true;
@@ -497,6 +491,10 @@
   (async () => {
     const cfg = await send({ type: "getConfig" });
     if (cfg.ok && cfg.data) config = { ...config, ...cfg.data };
+    if (IS_TOP) {
+      const pending = await send({ type: "takePending" });
+      if (pending.ok && pending.data) await offerSave(pending.data);
+    }
     setTimeout(autoFillOnce, 600);
   })();
 })();
